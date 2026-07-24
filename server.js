@@ -35,16 +35,36 @@ app.use((err, req, res, next) => {
   res.status(500).json({ code: 500, msg: '服务器内部错误' });
 });
 
-// 每日自动校验调度：在配置的时:分触发一次
+// 每日自动校验调度：
+//   - 主校验：config.verifyHour:verifyMinute（默认 17:00），覆盖 A 股/港股当天
+//   - 追加校验：次日 05:05，覆盖美股前一交易日（美股收盘 ≈ 北京时间次日凌晨 4-5 点）
+//   - 启动补跑：服务启动时若已过主校验时间且当日未执行过，立即补跑一次
 function scheduleDailyVerify() {
-  const tick = () => {
+  let lastRunDate = ''; // 记录最近一次执行日期，防止重启后重复执行
+  const shouldRun = (h, m) => {
     const now = new Date();
-    if (now.getHours() === config.verifyHour && now.getMinutes() === config.verifyMinute) {
-      runVerify().then((r) => console.log('[verify] 定时校验完成:', r)).catch((e) => console.error('[verify] 失败', e));
-    }
+    return now.getHours() === h && now.getMinutes() === m;
   };
-  setInterval(tick, 60 * 1000);
-  console.log(`[verify] 已注册每日 ${config.verifyHour}:${String(config.verifyMinute).padStart(2, '0')} 自动校验`);
+  const doRun = (label) => {
+    const today = new Date().toISOString().slice(0, 10);
+    if (lastRunDate === today) return; // 当天已执行过主校验，跳过
+    lastRunDate = today;
+    runVerify()
+      .then((r) => console.log(`[verify] ${label}完成:`, r))
+      .catch((e) => console.error(`[verify] ${label}失败`, e));
+  };
+  // 启动补跑：若当前时间已过主校验点且今天还没跑过，立即补跑
+  const now = new Date();
+  const nowStr = now.toISOString().slice(0, 10);
+  const pastMain = (now.getHours() > config.verifyHour || (now.getHours() === config.verifyHour && now.getMinutes() >= config.verifyMinute));
+  if (pastMain) { lastRunDate = nowStr; doRun('启动补跑'); }
+  // 每分钟检查是否到达校验时刻
+  setInterval(() => {
+    if (shouldRun(config.verifyHour, config.verifyMinute)) doRun('定时校验');
+    // 次日 05:05 追加：专门处理美股（前一交易日目标日 < 今天）
+    if (shouldRun(5, 5)) doRun('美股追加校验');
+  }, 60 * 1000);
+  console.log(`[verify] 已注册自动校验: 主${config.verifyHour}:${String(config.verifyMinute).padStart(2, '0')} + 追加 05:05(美股)`);
 }
 
 if (require.main === module) {

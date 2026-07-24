@@ -509,12 +509,38 @@ async function loadDayDetail(date) {
     const data = await r.json();
     if (!data || data.code !== 0) { alert('加载失败'); return; }
     const list = (data.data && data.data.list) || [];
-    // 当天没有提交任何预测：仅提示，不跳转
     if (!list.length) { alert('当天没有提交预测'); return; }
-    // 当天有预测但没上传 HTML 逻辑：提示，不跳转
-    const hit = list.find((p) => p.reason_file);
-    if (hit) window.location.href = 'api/predictions/' + hit.id + '/reason';
-    else alert('当天未上传预测逻辑 HTML');
+    // 弹出详情面板：展示当天所有预测的 DB 实时数据（方向、状态），避免与静态 HTML 不一致
+    const box = $('#calDetailPopup');
+    if (!box) {
+      const el = document.createElement('div'); el.id = 'calDetailPopup'; el.className = 'popup-overlay hidden';
+      document.body.appendChild(el);
+    }
+    const hasHtml = list.some((p) => p.reason_file);
+    $('#calDetailPopup').innerHTML =
+      `<div class="popup-box" style="max-width:560px">` +
+      `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">` +
+      `<h4 style="margin:0">${date} · ${state.calMarket === 'STOCK' ? (state.calSymbol || '个股') : ((state.meta.markets && state.meta.markets[state.calMarket]) || state.calMarket)} · 共${list.length}条</h4>` +
+      `<button id="closeCalDetail" style="background:none;border:none;color:var(--muted);font-size:20px;cursor:pointer">&times;</button>` +
+      `</div>` +
+      list.map((p) => {
+        const dirTag = `<span class="tag ${p.direction}">${p.direction === 'UP' ? '看涨' : '看跌'}</span>`;
+        let stTag = '';
+        if (p.status === 'VERIFIED') stTag = p.is_hit ? '<span class="tag hit">命中</span>' : '<span class="tag miss">未中</span>';
+        else if (p.status === 'PENDING') stTag = '<span class="tag pending">待校验</span>';
+        else stTag = '<span class="tag err">异常</span>';
+        const htmlBtn = p.reason_file ? `<a class="tag copy" href="api/predictions/${p.id}/reason" target="_blank" style="text-decoration:none;font-size:12px">查看逻辑</a>` : '';
+        return `<div style="padding:8px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">` +
+          `<div><b>${escapeHtml(p.symbol_name || p.symbol)}</b> ${dirTag} ${stTag}</div>` +
+          `<div style="font-size:12px;color:var(--muted)">${htmlBtn}<span class="meta">#${p.id}</span></div>` +
+          `</div>`;
+      }).join('') +
+      (hasHtml ? '<div class="meta" style="margin-top:8px;font-size:12px">点击"查看逻辑"在新窗口打开上传的分析报告（方向以页面上方 DB 数据为准）</div>' : '') +
+      `</div>`;
+    $('#calDetailPopup').classList.remove('hidden');
+    $('#closeCalDetail').onclick = () => { $('#calDetailPopup').classList.add('hidden'); };
+    // 点击遮罩关闭
+    $('#calDetailPopup').onclick = (e) => { if (e.target === $('#calDetailPopup')) $('#calDetailPopup').classList.add('hidden'); };
   } catch (e) {
     alert('加载失败');
   }
