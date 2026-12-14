@@ -4,6 +4,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
+const { execFileSync } = require('child_process');
 const db = require('../db');
 const config = require('../config');
 const { MARKETS, STOCK_MARKETS, normalizeSymbol, resolveSymbolName, fetchSecurityName, expandMarketFilter } = require('../market');
@@ -20,7 +21,65 @@ function nextTradingDay(from = new Date()) {
 
 function todayStr() { return new Date().toISOString().slice(0, 10); }
 
-// 上传的 HTML 文件存内存，再落盘到 reasonsDir
+const COS_PYTHON = process.env.COS_PYTHON || '/opt/experience/backend/.venv/bin/python';
+const COS_HELPER = process.env.COS_UPLOAD_HELPER || path.resolve(__dirname, '..', '..', 'scripts', 'cos_upload.py');
+
+function runCosHelper(args, input) {
+  if (process.env.COS_ENABLED === 'false') return null;
+  try {
+    const out = execFileSync(COS_PYTHON, [COS_HELPER, ...args], {
+      input: input || Buffer.alloc(0),
+      encoding: 'utf8',
+      timeout: 30000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const parsed = JSON.parse(out);
+    return parsed && parsed.ok ? parsed : null;
+  } catch (err) {
+    console.error('[cos] helper failed', err.message);
+    return null;
+  }
+}
+
+function readCosObject(key) {
+  return execFileSync(COS_PYTHON, [COS_HELPER, '--get', key], {
+    timeout: 30000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
+function cosKeyFromUrl(value) {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)) return null;
+  try {
+    const key = decodeURIComponent(new URL(value).pathname.replace(/^\//, ''));
+    return key || null;
+  } catch {
+    return null;
+  }
+}
+
+function storeReasonHtml(row, html) {
+  const key = `stockforecast/reasons/${row.id}.html`;
+  const cos = runCosHelper(['--private', key], html);
+  if (cos?.url) return cos.url;
+  const safeName = `${row.id}.html`;
+  fs.writeFileSync(path.join(config.reasonsDir, safeName), html);
+  return safeName;
+}
+
+function removeReasonFile(value) {
+  if (!value) return;
+  const key = cosKeyFromUrl(value);
+  if (key) {
+    runCosHelper(['--delete', key]);
+    return;
+  }
+  if (!/^[A-Za-z0-9_-]+\.html$/.test(value)) return;
+  const fp = path.join(config.reasonsDir, value);
+  if (fs.existsSync(fp)) fs.unlinkSync(fp);
+}
+
+// 上传的 HTML 文件优先私有写入 COS，失败时回退本地 reasonsDir
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: config.reasonMaxBytes },
@@ -98,11 +157,10 @@ router.post('/', (req, res, next) => {
       if (html.length > config.reasonMaxBytes) {
         return res.status(400).json({ code: 400, msg: 'HTML 文件超出大小限制' });
       }
-      const safeName = row.id + '.html';
-      fs.writeFileSync(path.join(config.reasonsDir, safeName), html);
+      const reasonFile = storeReasonHtml(row, html);
       db.prepare('UPDATE predictions SET reason_file=?, reason=? WHERE id=?')
-        .run(safeName, caption, row.id);
-      row.reason_file = safeName;
+        .run(reasonFile, caption, row.id);
+      row.reason_file = reasonFile;
       row.reason = caption;
     }
 
@@ -118,12 +176,25 @@ router.get('/:id/reason', resolveUser, (req, res) => {
   const ph = ids.map(() => '?').join(',');
   const row = db.prepare(`SELECT * FROM predictions WHERE id=? AND user_id IN (${ph})`).get(parseInt(req.params.id, 10), ...ids);
   if (!row || !row.reason_file) return res.status(404).json({ code: 404, msg: '无关联逻辑文件' });
-  const fp = path.join(config.reasonsDir, row.reason_file);
-  if (!fs.existsSync(fp)) return res.status(404).json({ code: 404, msg: '文件不存在' });
+  const cosKey = cosKeyFromUrl(row.reason_file);
+  let bytes;
+  if (cosKey) {
+    try {
+      bytes = readCosObject(cosKey);
+    } catch (err) {
+      console.error('[cos] 读取逻辑文件失败', err.message);
+      return res.status(404).json({ code: 404, msg: '文件不存在' });
+    }
+  } else {
+    if (!/^[A-Za-z0-9_-]+\.html$/.test(row.reason_file)) return res.status(404).json({ code: 404, msg: '文件不存在' });
+    const fp = path.join(config.reasonsDir, row.reason_file);
+    if (!fs.existsSync(fp)) return res.status(404).json({ code: 404, msg: '文件不存在' });
+    bytes = fs.readFileSync(fp);
+  }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Content-Security-Policy',
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: *; font-src * data:; connect-src 'none'");
-  res.send(fs.readFileSync(fp));
+  res.send(bytes);
 });
 
 // 列表/筛选（同一 symbol+target_date 只保留最新一条，避免重复提交导致多条）
@@ -194,12 +265,9 @@ router.patch('/:id', (req, res, next) => {
     : (typeof body.reason_html === 'string' && body.reason_html.length ? Buffer.from(body.reason_html, 'utf8') : null);
   if (html) {
     if (html.length > config.reasonMaxBytes) return res.status(400).json({ code: 400, msg: 'HTML 文件超出大小限制' });
-    const safeName = row.id + '.html';
-    fs.writeFileSync(path.join(config.reasonsDir, safeName), html);
-    reasonFile = safeName;
+    reasonFile = storeReasonHtml(row, html);
   } else if (parseInt(body.remove_reason_file, 10) === 1 && row.reason_file) {
-    const fp = path.join(config.reasonsDir, row.reason_file);
-    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    removeReasonFile(row.reason_file);
     reasonFile = null;
   }
 
@@ -227,10 +295,7 @@ router.delete('/:id', resolveUser, (req, res) => {
     return res.status(403).json({ code: 403, msg: '无权删除该预测' });
   }
   try {
-    if (row.reason_file) {
-      const fp = path.join(config.reasonsDir, row.reason_file);
-      if (fs.existsSync(fp)) fs.unlinkSync(fp);
-    }
+    if (row.reason_file) removeReasonFile(row.reason_file);
     db.prepare('DELETE FROM predictions WHERE id=?').run(id);
     res.json({ code: 0, msg: '已删除' });
   } catch (e) {
