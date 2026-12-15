@@ -77,12 +77,14 @@ def validate_key(key: str) -> str:
 
 def object_body(client, bucket: str, key: str) -> bytes:
     body = client.get_object(Bucket=bucket, Key=key)["Body"]
-    if hasattr(body, "get_stream_to_bytes"):
-        data = body.get_stream_to_bytes()
-        return data.encode() if isinstance(data, str) else bytes(data)
     if hasattr(body, "read"):
-        data = body.read()
-        return data.encode() if isinstance(data, str) else bytes(data)
+        chunks = []
+        while True:
+            part = body.read(1024 * 1024)
+            if not part:
+                break
+            chunks.append(part.encode() if isinstance(part, str) else bytes(part))
+        return b"".join(chunks)
     raise RuntimeError("unsupported COS response body")
 
 
